@@ -126,10 +126,13 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 - 若某观测子句没有任何可行候选能覆盖（典型：多出一个旋转轨迹和固定玻璃
   轨迹都到不了的格），或约束下无覆盖，求解器返回结构化 `conflicts`
   （第几张图、phase、rotation、格号、原因、中文说明）。
-- 无状态 `/api/analyze` 直接回 `409`；状态化追加扫图/擦拭时**先在锁内
-  对“旧数据+新记录”整体求解，通过后才写 SQLite**，所以矛盾扫图不会落库，
-  上一条成功结论快照随错误响应返回，`GET /api/cases/{id}/review` 仍得到
-  原结论。矛盾擦拭同理（先校验后写，旧擦拭不被破坏）。
+- 无状态 `/api/analyze` 直接回 `409`；状态化追加扫图/擦拭时**先在
+  `BEGIN IMMEDIATE` 写事务内对“当前生效资料 + 新记录”整体求解，通过后
+  才与结论快照在同一事务写 SQLite**，所以矛盾扫图不会落库，上一条成功
+  结论快照随错误响应返回，`GET /api/cases/{id}/review` 仍得到原结论。
+  矛盾擦拭同理（先校验后写，旧擦拭不被破坏）。跨进程并发时，后生效的
+  提交在拿到写锁后重新读取先生效者的资料再复核，因此“两笔可共存则都
+  入库、互斥则退回后笔”的规则在多进程下同样成立。
 
 ---
 
@@ -213,10 +216,34 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ---
 
-## 4. SQLite 记录结构
+## 4. SQLite 记录结构与并发/事务保证
 
-`app/db.py` 使用标准库 `sqlite3`（WAL、外键开启、忙等 30s、全局
-`RLock` 串行化“读模型→求解→写库”事务段）：
+`app/db.py` 使用标准库 `sqlite3`（WAL、外键开启、忙等 30s、
+`synchronous=FULL`）。**同机可能有多个服务进程共用同一个 SQLite 文件**，
+进程内的 `threading.RLock` 无法跨进程互斥，因此并发正确性以 SQLite 自身的
+事务锁为准（RLock 仅用于减少同进程内的锁竞争与无谓重试）：
+
+- **显式事务边界**：连接以 `isolation_level=None`（autocommit）打开，
+  模块不再隐式开事务；仓储函数**不再各自 `commit()`**，事务由
+  `db.write_tx()` / `db.read_tx()` 两个上下文管理器统一控制。
+- **写事务 `BEGIN IMMEDIATE`**：进入事务即获取 RESERVED 写锁，
+  “读取当前生效的案件资料 → 按生效资料整体复核 → 写库”整段对其他进程
+  互斥。后到的写事务在锁处等待，拿到锁后**重新读取**最新资料再复核——
+  每笔提交都按**生效时**的案件资料复核：
+  - 两笔上报能被同一套灰粒布置同时解释 → 都入库（各占一个唯一 `seq`）；
+  - 不存在同时解释两笔的布置 → 先生效者保留，后生效者按原规则返回
+    `409 SCAN_CONTRADICTION` 并整体回滚，响应仍带 `preserved_review`。
+  锁等待由 `busy_timeout=30s` 消化，极端竞争下服务层另有有限次重读重试，
+  最终失败返回 `503 DB_BUSY` 而不是脏写或 500。
+- **原子写入**：一次写入涉及的 `cases`（几何）、`scans`（扫图）、
+  `wipes`（擦拭）、`review_snapshots`（结论快照）在**同一个事务**里
+  一起 `COMMIT`；写到一半出错或进程停机（未提交事务随进程死亡自动
+  回滚），旧一整套资料原样保留，不会留下“新扫图 + 旧快照”的半成品。
+- **快照一致读**：读路径在单个 deferred 事务（`db.read_tx()`）内完成
+  全部 `SELECT`；事务的读快照在第一条 SELECT 时建立，整次查询读的是
+  同一份已生效资料，不会读到并发写入的中间状态。
+
+表结构（保持不变）：
 
 - `cases(case_id PK, cell_size, point_unit, y_axis, center_json,
   grid_cols, grid_rows, created_at, updated_at)`：一个复核案件一套方格
@@ -225,9 +252,10 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
   updated_at)`：每案件**唯一一次**擦拭（upsert；矛盾时不进入写入）。
 - `scans(id PK, case_id FK, seq, phase, rotation, label, client_id,
   points_json, cells_json, created_at, UNIQUE(case_id,seq))`：扫图原始
-  点坐标与量化格同时留档，`seq` 即接收顺序。
+  点坐标与量化格同时留档，`seq` 即接收顺序；`UNIQUE(case_id,seq)` 是
+  跨进程 seq 分配的最后一道防线。
 - `review_snapshots(id PK, case_id FK, created_at, payload_json)`：每次
-  成功变更追加一条结论快照；矛盾退回不产生快照，错误响应中的
+  成功变更在同一事务内追加一条结论快照；矛盾退回不产生快照，错误响应中的
   `preserved_review` 即最新快照。
 
 环境变量 `DARKROOM_DB` 可改数据库路径（Compose 中为
@@ -243,15 +271,18 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 │   ├── geometry.py    # 方格量化、中心、顺时针旋转（down/up 两种轴向）
 │   ├── solver.py      # 候选轨迹、子句位集、最小集合覆盖 B&B、确定/可能判定
 │   ├── schemas.py     # Pydantic 请求/响应模型与别名
-│   ├── db.py          # SQLite  schema 与仓储函数
-│   ├── service.py     # 归一化、场景构建、求解编排、入库与序列化
+│   ├── db.py          # SQLite 连接、显式 write_tx/read_tx 事务与仓储函数
+│   ├── service.py     # 归一化、场景构建、求解编排、跨进程事务入库与序列化
 │   ├── errors.py      # ApiError / InputError(422) / ConflictError(409)
 │   ├── example.py     # 内置演示场景与期望结论
 │   └── main.py        # FastAPI 路由、异常处理、/docs 元信息、首页
 ├── tests/test_api.py  # 12 个 TestClient 端到端测试（临时 SQLite）
+├── tests/test_concurrency.py  # 7 个多进程并发/原子回滚/快照读回归测试
 ├── scripts/
 │   ├── self_test.py   # 纯核心自测：268 项断言 + 240 组暴力枚举交叉核对
 │   ├── demo_flow.py   # 对运行中服务的 28 项 HTTP 端到端断言
+│   ├── concurrency_flow.py  # 单服务并发上报/矛盾退回/查询一致性（16 项 HTTP 断言）
+│   ├── two_process_flow.py  # 两个服务进程共用同一 SQLite 的跨进程互斥（9 项断言）
 │   └── run_checks.sh  # 交付前一键核对
 ├── Dockerfile         # python:3.11-slim + 锁定版本依赖 + healthcheck
 ├── docker-compose.yml# 单服务 + 命名卷 + 端口 8000
@@ -264,9 +295,24 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ## 6. 实测结果（本交付环境真实执行）
 
-执行环境：Debian 12 容器、Python 3.11.2、x86_64；依赖以用户态安装
+执行环境：Debian 12 容器、Python 3.11.2、x86_64；依赖装在用户态目录
 （fastapi 0.165.2 / uvicorn 0.56.0 / pydantic 2.14.4 / httpx 0.29.0 /
-pytest 9.2.0，与 `requirements.txt` 锁定一致）。
+pytest 9.2.0，与 `requirements.txt` 锁定一致）。本环境无 Docker daemon，
+容器相关只能做静态校验（见第 7 节），并发/事务用**真实多进程 + 真实
+uvicorn HTTP** 实测。
+
+### 6.1 修复前的缺陷复现（修复后同样脚本转为通过）
+
+- **跨进程互斥失效**：两个独立进程同时向一个不存在的案件追加首扫，
+  旧实现下其中一个稳定抛 `sqlite3.IntegrityError: UNIQUE constraint
+  failed: cases.case_id`（HTTP 500、上报丢失）；已存在案件并发追加时
+  还可能各自按旧资料复核后双双落库。根因是 `threading.RLock` 只在
+  单进程内有效，而多个服务进程各自有一把锁。
+- **写入非原子**：整案提交在第 3 张扫图写入后注入异常，旧实现留下
+  `scans=3` 的半成品（几何/部分扫图已各自 `commit`，快照没写成），
+  即“新扫图 + 旧快照”的撕裂状态。
+
+### 6.2 修复后核对结果（全部真实执行）
 
 1. **核心自测** `python3 scripts/self_test.py`：
    `SELF-TEST RESULT: 268 passed, 0 failed / ALL KEY FUNCTION TESTS PASSED`。
@@ -274,55 +320,74 @@ pytest 9.2.0，与 `requirements.txt` 锁定一致）。
    A/B/C、possible 空）；5×5 中心格歧义（不擦→`possible=[(2,2)]`；
    擦拭且擦后仍见→`certain=[(2,2)]`）；矛盾定位；**240 个随机小场景上
    求解器逐格判定与“枚举全部候选子集”的暴力最优统计完全一致**。
-2. **API 测试** `python3 -m pytest tests/`：
-   `12 passed, 1 warning`（唯一 warning 是 Starlette 对 TestClient
-   使用 httpx 的弃用提示，不影响结果）。覆盖 /health、/docs、OpenAPI
-   路径、演示分析、矛盾 409、四类输入校验、cells/up 约定、状态化
-   全流程与矛盾保留、首扫规则与自动建案、整案提交不被矛盾覆盖、
-   demo 播种、SQLite 表结构、路径/字段别名。
-3. **真实 uvicorn HTTP 端到端** `python3 scripts/demo_flow.py`
-   （服务以 `uvicorn app.main:app --host 127.0.0.1 --port 8000` 启动，
-   `DARKROOM_DB=/tmp/darkroom_local2.db`）：
-   `E2E RESULT: 28/28 checks passed / ALL END-TO-END CHECKS PASSED`，
-   包含 /docs 页面、无状态分析、矛盾 409、案件 `e2e` 的 PUT 几何→
-   POST 擦拭→5 张扫图按 S1…S5（S4 为迟到擦前）顺序追加→结论一致→
-   矛盾 S6 退回且响应带 `preserved_review`→GET review/scans/wipe
-   均保持原状（扫图仍 5 张）→default 整案提交与矛盾整案不覆盖→
-   `/api/demo/seed`。
-4. **别名/落库抽查**：`/healthz`、裸 `/analyze`（`coords`+顶层
-   `wipe_cells`）、裸 `/review`、OpenAPI 共 22 条路径均符合预期；
-   压测同库 SQLite 实际行数：`cases=3`（e2e/default/demo）、
-   `scans=15`（每案 5）、`wipes=3`、`review_snapshots=7`。
-5. **性能**：20 张扫图、首扫 12 格的随机矛盾场景求解约 **2 ms**；
-   35 张扫图的演示级场景（含全部逐格强制/可能判定，25 次约束求解）
-   约 **50 ms**。
-6. **静态核对**：`python3 -m py_compile app/*.py scripts/*.py
-   tests/*.py` 全部通过；`docker-compose.yml` 经 PyYAML 解析通过，并用官方
-   **Docker Compose v2.32.4 二进制执行 `docker compose -f docker-compose.yml
-   config` 成功（rc=0）**，解析出构建上下文 `/workspace`、`8000:8000`、
-   命名卷 `darkroom-data → /data`、`DARKROOM_DB=/data/darkroom.db` 与
-   healthcheck，字段与预期一致。
+2. **API + 并发事务测试** `python3 -m pytest tests/`：
+   **`19 passed, 1 warning`**（warning 为 Starlette TestClient 的 httpx
+   弃用提示，不影响结果）。其中 `tests/test_api.py` 12 个原有端到端用例
+   全部保持通过；新增 `tests/test_concurrency.py` 7 个回归用例：
+   - 两进程并发、可共存两笔 → 都 200、seq 为 1/2；
+   - 两进程并发、互斥两笔 → 一进一退（409 `SCAN_CONTRADICTION`），
+     库内仅先生效那笔，退回后复核仍可读；
+   - 连续 6 组并发对无 seq 撞车、无 500；
+   - 整案提交中途异常 → 几何/扫图/擦拭/快照整体回滚，旧套计数不变；
+   - 追加扫图与快照同事务：快照写失败时扫图一并回滚；
+   - 读事务单快照：读事务进行中外部提交不改变本事务视图；
+   - 子进程在多表写入中途被 `os._exit(2)` 强杀（模拟断电）→
+     `PRAGMA integrity_check=ok`，旧一整套（1 案/5 扫图/1 擦拭/1 快照）
+     完整保留，新连接复核结论不变。
+3. **真实 uvicorn HTTP 端到端（单服务，端口 8000）**：
+   - `python3 scripts/demo_flow.py` →
+     `E2E RESULT: 28/28 checks passed`，含 /docs、无状态分析、矛盾 409、
+     案件 `e2e` 几何→擦拭→5 张扫图增量追加→矛盾 S6 退回带
+     `preserved_review`→旧结论/扫图/擦拭保留→整案提交与矛盾整案不覆盖；
+   - `python3 scripts/concurrency_flow.py` →
+     `CONCURRENCY E2E RESULT: 16/16 checks passed`，含并发追加可共存
+     扫图（seq 2/3 不撞车）、并发互斥首扫一进一退、6 轮并发无 500、
+     矛盾整案退回后的查询一致性。
+4. **两个独立服务进程共用同一 SQLite**（8001 与 8002 两个 uvicorn
+   进程，`DARKROOM_DB` 指向同一个库文件），
+   `python3 scripts/two_process_flow.py` →
+   `TWO-PROCESS RESULT: 9/9 checks passed`。请求显式分发到两个端口，
+   验证跨进程写锁：可共存扫图经两进程并发追加后 seq 唯一（2、3）、
+   两进程互读一致；互斥首扫一进一退且带 `preserved_review`；5 轮压力
+   全部 200。事后核对库内 19 张扫图对应 19 个唯一 `(case_id, seq)`、
+   19 条快照，`journal_mode=wal`。
+5. **别名/落库抽查**：`/healthz`、裸 `/analyze`、裸 `/review`、
+   OpenAPI 共 22 条路径均符合预期；运行期 PRAGMA 实测
+   `journal_mode=wal`、`foreign_keys=1`、`busy_timeout=30000`、
+   `synchronous=2(FULL)`、连接 `isolation_level=None`（显式事务）。
+6. **性能**：求解器本身未改动，20 张扫图、首扫 12 格的随机矛盾场景
+   求解约 **2 ms**；演示级场景（含全部逐格判定）约 **50 ms**。写事务
+   持锁时间仅为“一次求解 + 本地表写入”，实测并发请求无超时。
+7. **静态核对**：`python3 -m py_compile app/*.py scripts/*.py
+   tests/*.py` 全部通过；`docker-compose.yml` 经 PyYAML 解析通过，
+   解析出构建上下文 `/workspace`、`8000:8000`、命名卷
+   `darkroom-data → /data`、`DARKROOM_DB=/data/darkroom.db` 与
+   healthcheck，字段与预期一致（Dockerfile/Compose 文件本次未改动）。
 
 复现：
 
 ```bash
-bash scripts/run_checks.sh                 # self_test + pytest
-uvicorn app.main:app --port 8000 &        # 另开终端
-python3 scripts/demo_flow.py               # 28 项 HTTP 断言
+bash scripts/run_checks.sh                  # self_test(268) + pytest(19) + 编译
+uvicorn app.main:app --port 8000 &         # 终端 1
+python3 scripts/demo_flow.py                # 28 项 HTTP 断言
+python3 scripts/concurrency_flow.py         # 16 项并发/中断 HTTP 断言
+# 跨进程：再用同一 DARKROOM_DB 在 8001/8002 起两个 uvicorn
+python3 scripts/two_process_flow.py         # 9 项跨进程互斥断言
 ```
 
 ---
 
 ## 7. 未完成项与已知限制（如实说明）
 
-1. **未在本沙箱内实际执行 `docker compose build/up`**：该代理容器内没有
-   Docker CLI 守护进程/套接字，也无 root 权限（官方 Compose 二进制的
-   `config` 校验通过、`build --dry-run` 因无 daemon 失败，属环境限制）。
-   已做的替代验证：Compose 文件经 Compose v2.32.4 `config` 解析 rc=0；
-   Dockerfile 为标准 `python:3.11-slim` 流程且依赖版本在同版本
-   Python 3.11（Debian 12）上以 uvicorn/TestClient 完整实测（268 + 12 +
-   28 项断言全绿）。评测环境执行 `docker compose up --build` 即可；若构建
-   网络无法访问 PyPI，需要在 Dockerfile 的 `pip install` 处配置内网镜像源。
+1. **未在本沙箱内实际执行 `docker compose build/up`**：该环境内没有
+   Docker CLI/守护进程（`which docker` 无结果），也无 root 权限，属
+   环境限制。已做的替代验证：`docker-compose.yml` 经 PyYAML 解析通过、
+   字段与预期一致；Dockerfile/Compose 本次未改动，沿用原有标准
+   `python:3.11-slim` 流程；同一 Python 3.11 版本下以真实 uvicorn（含
+   两个进程共用一个 SQLite 的场景）与 TestClient 完整实测，
+   268 + 19 + 28 + 16 + 9 项断言全绿。评测环境执行
+   `docker compose up --build` 即可；若构建网络无法访问 PyPI，需要在
+   Dockerfile 的 `pip install` 处配置内网镜像源。
 2. **/docs 的 Swagger UI 静态资源默认走 jsDelivr CDN**：无外网的浏览器里
    Swagger 界面资源可能加载不全，但 `/docs` HTML、`/openapi.json` 与全部
    接口不受影响（自动化测试已验证）。如需完全离线，可后续把
@@ -333,7 +398,10 @@ python3 scripts/demo_flow.py               # 28 项 HTTP 断言
    显式 `center=[30,30]` + 6×6，结论可独立复算；若评测自带场景的坐标
    约定不同，应在请求中传 `center`/`grid_*`/`y_axis`。
 4. 服务面向单机复核演示与小规模案件（首扫 ≤12 格、候选 ≤24、求解毫秒
-   级），未做鉴权、多用户与水平扩展；SQLite 写入用全局锁串行化。
+   级），未做鉴权、多用户与水平扩展。写事务在进程内由 `RLock` 串行、
+   跨进程由 SQLite `BEGIN IMMEDIATE` 写锁串行，因此同一时刻全库只有一个
+   写事务；对本场景的毫秒级求解足够，若未来需要高写入并发应换用
+   client/server 数据库。
 5. 擦拭输入按“格号列表”或“坐标点量化到格”处理；若未来擦拭以连续折线
    给出、需要栅格化线段经过的所有格，需在调用方或新增端点中补一步
    画线栅格化（当前题目语义是“擦过的玻璃格”集合，已覆盖）。

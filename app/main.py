@@ -84,6 +84,7 @@ async def unhandled_handler(request, exc: Exception) -> JSONResponse:
 @app.get("/health", tags=["meta"], summary="健康检查")
 def health() -> Dict[str, Any]:
     db.init_db()
+    # autocommit 下的只读探测，不开事务
     conn = db.connect()
     try:
         conn.execute("SELECT 1").fetchone()
@@ -340,10 +341,7 @@ def get_case_review(case_id: str) -> Dict[str, Any]:
 def get_case_snapshots(case_id: str) -> Dict[str, Any]:
     db.init_db()
     with db.DB_LOCK:
-        conn = db.connect()
-        try:
+        with db.read_tx() as conn:
             if db.get_case(conn, case_id) is None:
                 raise ApiError(404, "CASE_NOT_FOUND", f"案件 {case_id!r} 不存在。")
             return {"case_id": case_id, "snapshots": db.list_snapshots(conn, case_id)}
-        finally:
-            conn.close()

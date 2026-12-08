@@ -1,0 +1,5 @@
+# 本地/CI 自测额外依赖（镜像运行不需要）
+-r requirements.txt
+httpx==0.29.0
+pytest==9.2.0
+PyYAML==6.0.4

@@ -1,0 +1,4 @@
+# 运行时依赖（版本与本地自测环境一致，已在 Python 3.11 验证）
+fastapi==0.165.2
+uvicorn[standard]==0.56.0
+pydantic==2.14.4
